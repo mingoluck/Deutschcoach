@@ -781,6 +781,230 @@ struct PracticeEngineTests {
 
 // MARK: - Checked libraries (DESIGN.md §3.2)
 
+// MARK: - Excluding words (DESIGN.md §3.4)
+
+struct ExcludedWordsTests {
+    private func token(_ form: String, _ pos: String) -> AnnotationToken {
+        AnnotationToken(form: form, lemma: form.lowercased(), pos: pos, feature: "")
+    }
+
+    /// "Ich trinke gern Kaffee." with Kaffee as the entry, as in the fixture seed.
+    private var kaffee: SentenceAnnotation {
+        SentenceAnnotation(words: [token("Ich", "PRON"), token("trinke", "VERB"), token("gern", "ADV"),
+                                   token("Kaffee", "NOUN"), token(".", "PUNCT")], spans: [])
+    }
+
+    private func score(_ heard: String, excluded: Set<Int>) -> AnswerMatcher.Result {
+        AnswerMatcher.score(de: "Ich trinke gern Kaffee.", spoken: nil, heard: heard, annotation: kaffee, excluded: excluded)
+    }
+
+    @Test func onlyContentWordsThatAreNotEntriesCanBeExcluded() {
+        let entries: Set = [3]
+        #expect(ExcludedWords.canExclude(1, in: kaffee, entryTokens: entries))
+        #expect(ExcludedWords.canExclude(2, in: kaffee, entryTokens: entries))
+        #expect(!ExcludedWords.canExclude(0, in: kaffee, entryTokens: entries))  // pronoun
+        #expect(!ExcludedWords.canExclude(3, in: kaffee, entryTokens: entries))  // the entry
+        #expect(!ExcludedWords.canExclude(4, in: kaffee, entryTokens: entries))  // punctuation
+        #expect(!ExcludedWords.canExclude(9, in: kaffee, entryTokens: entries))
+    }
+
+    @Test func readingWordsMapToTokensByOccurrence() {
+        let repeated = SentenceAnnotation(words: [token("Kaffee", "NOUN"), token("und", "CCONJ"), token("Kaffee", "NOUN")], spans: [])
+        #expect(ExcludedWords.tokens(of: "Kaffee und Kaffee", in: repeated) == [0: 0, 1: 1, 2: 2])
+        // A number written out in `spoken` maps to its digits; as a NUM it can never be excluded.
+        let clock = SentenceAnnotation(words: [token("Wir", "PRON"), token("fahren", "VERB"), token("um", "ADP"),
+                                               token("12", "NUM"), token("Uhr", "NOUN"), token("ab", "ADP"), token(".", "PUNCT")], spans: [])
+        #expect(ExcludedWords.tokens(of: "Wir fahren um zwölf Uhr ab.", in: clock) == [0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5])
+        #expect(!ExcludedWords.canExclude(3, in: clock, entryTokens: []))
+        // A spoken form without a written counterpart has no token.
+        #expect(ExcludedWords.tokens(of: "Wir fahren um zwölf Uhr los", in: clock)[5] == nil)
+    }
+
+    @Test func comparedWordsCarryTheirToken() {
+        let result = score("Ich trinke gern Tee", excluded: [])
+        #expect(result.alignment?.words.map(\.token) == [0, 1, 2, 3])
+    }
+
+    @Test func anExcludedWordIsNotChecked() {
+        #expect(score("Ich trinke kern Kaffee", excluded: []).outcome == .fail)
+        let result = score("Ich trinke kern Kaffee", excluded: [2])
+        #expect(result.outcome == .pass)
+        #expect(result.alignment?.words[2].status == .excluded(heard: "kern"))
+        // Said right, it is a plain match.
+        #expect(score("Ich trinke gern Kaffee", excluded: [2]).alignment?.words[2].status == .match)
+        // Other words are still checked.
+        #expect(score("Ich trinke kern Tee", excluded: [2]).outcome == .fail)
+    }
+
+    @Test func anUnsaidExcludedWordIsStillMissing() {
+        let result = score("Ich trinke Kaffee", excluded: [2])
+        #expect(result.outcome == .fail)
+        #expect(result.alignment?.words[2].status == .missing)
+    }
+
+    @Test func excludedWordsJoinARunWithForeignNames() {
+        let annotation = SentenceAnnotation(words: [token("Ich", "PRON"), token("treffe", "VERB"), token("García", "PROPN"),
+                                                    token("heute", "ADV"), token(".", "PUNCT")], spans: [])
+        let result = AnswerMatcher.score(de: "Ich treffe García heute.", spoken: nil, heard: "Ich treffe Garsia hoite",
+                                         names: annotation.foreignNames, annotation: annotation, excluded: [3])
+        #expect(result.outcome == .pass)
+        #expect(result.alignment?.words.map(\.status) == [.match, .match, .name(heard: nil), .excluded(heard: "Garsia hoite")])
+    }
+}
+
+@MainActor
+struct ExclusionEngineTests {
+    /// An active session of `count` items, all "Ich trinke gern Kaffee." (Kaffee is the entry).
+    private func kaffeeSession(_ database: AppDatabase, count: Int = 1) async throws -> Int64 {
+        let id = try await sentenceId("a1.dbg_kaffee.1", in: database)
+        try await database.writer.write { db in
+            var session = Session(seedIds: [Fixture.seedId], status: .active, createdAt: 1)
+            try session.insert(db)
+            for position in 1...count {
+                try SessionItem(sessionId: session.id!, position: position, sentenceId: id, mode: .shadow, status: .pending).insert(db)
+            }
+        }
+        return id
+    }
+
+    private func makeEngine(_ database: AppDatabase) -> PracticeEngine {
+        PracticeEngine(database: database, recognizer: SilentRecognizer(), speaker: SilentSpeaker(),
+                       seedIds: [Fixture.seedId], random: SplitMix64(seed: 1))
+    }
+
+    private func word(_ engine: PracticeEngine, _ index: Int) throws -> Alignment.Word {
+        try #require(engine.outcome?.result.alignment?.words[index])
+    }
+
+    private func events(_ database: AppDatabase) async throws -> [(PracticeOutcome, PracticeEventDetail)] {
+        try await database.writer.read { db in
+            try PracticeEvent.order(Column("id")).fetchAll(db).map {
+                ($0.outcome, try JSONDecoder().decode(PracticeEventDetail.self, from: Data(($0.detail ?? "{}").utf8)))
+            }
+        }
+    }
+
+    private func level(_ database: AppDatabase, _ id: Int64) async throws -> Int? {
+        try await database.writer.read { db in try Progress.fetchOne(db, key: id)?.level }
+    }
+
+    private func exclusions(_ database: AppDatabase) async throws -> [ExcludedToken] {
+        try await database.writer.read { db in try ExcludedToken.fetchAll(db) }
+    }
+
+    @Test func excludingTurnsTheAnswerIntoAPassAndUndoingRestoresIt() async throws {
+        let database = try await seededDatabase()
+        let id = try await kaffeeSession(database)
+        let engine = makeEngine(database)
+        await engine.start(prepareSpeech: false)
+        await engine.submit(heard: "Ich trinke kern Kaffee", skipped: false)
+        #expect(engine.outcome?.result.outcome == .fail)
+        let failedLevel = try await level(database, id)
+
+        // Only the mismatched content word that is not the entry can be clicked.
+        #expect(engine.canToggleExclusion(try word(engine, 2)))
+        #expect(!engine.canToggleExclusion(try word(engine, 0)))
+        #expect(!engine.canToggleExclusion(try word(engine, 1)))  // matched
+
+        await engine.toggleExclusion(try word(engine, 2))
+        #expect(engine.outcome?.result.outcome == .pass)
+        #expect(engine.item?.excluded == [2])
+        #expect(try await exclusions(database).map { [$0.token] + [$0.form.count] } == [[2, 4]])
+        var recorded = try await events(database)
+        #expect(recorded.count == 1 && recorded[0].0 == .pass && recorded[0].1.excluded == [2] && recorded[0].1.mismatched == nil)
+        let passedLevel = try await level(database, id)
+        #expect(try #require(passedLevel) > (try #require(failedLevel)))
+        // The comparison stays, with the excluded word clickable to undo.
+        #expect(engine.outcome?.result.alignment?.hasExcludedMismatch == true)
+        #expect(engine.canToggleExclusion(try word(engine, 2)))
+
+        await engine.toggleExclusion(try word(engine, 2))
+        #expect(engine.outcome?.result.outcome == .fail)
+        #expect(try await exclusions(database).isEmpty)
+        recorded = try await events(database)
+        #expect(recorded.count == 1 && recorded[0].0 == .fail && recorded[0].1.excluded == nil && recorded[0].1.mismatched == [2])
+        #expect(try await level(database, id) == failedLevel)
+    }
+
+    @Test func entriesCannotBeExcluded() async throws {
+        let database = try await seededDatabase()
+        _ = try await kaffeeSession(database)
+        let engine = makeEngine(database)
+        await engine.start(prepareSpeech: false)
+        await engine.submit(heard: "Ich trinke gern Tee", skipped: false)
+        #expect(!engine.canToggleExclusion(try word(engine, 3)))
+        await engine.toggleExclusion(try word(engine, 3))
+        #expect(engine.outcome?.result.outcome == .fail)
+        #expect(try await exclusions(database).isEmpty)
+    }
+
+    @Test func laterAnswersLeaveTheWordUncheckedAndTheHistoryKeepsPastResults() async throws {
+        let database = try await seededDatabase()
+        let id = try await kaffeeSession(database, count: 2)
+        let engine = makeEngine(database)
+        await engine.start(prepareSpeech: false)
+        await engine.submit(heard: "Ich trinke kern Kaffee", skipped: false)
+        await engine.toggleExclusion(try word(engine, 2))
+        await engine.next()
+
+        #expect(engine.item?.position == 2 && engine.item?.excluded == [2])
+        await engine.submit(heard: "Ich trinke kern Kaffee", skipped: false)
+        #expect(engine.outcome?.result.outcome == .pass)
+        let recorded = try await events(database)
+        #expect(recorded.map(\.0) == [.pass, .pass] && recorded[1].1.excluded == [2])
+
+        let history = HistoryModel(database: database, speaker: SilentSpeaker(), makeRecognizer: { SilentRecognizer() })
+        await history.reload()
+        var items = try #require(history.sessions.first?.items)
+        #expect(items.allSatisfy { $0.excluded == [2] })
+        #expect(items[0].outcome?.result.alignment?.words[2].status == .excluded(heard: "kern"))
+
+        await history.removeExclusion(sentenceId: id, token: 2)
+        items = try #require(history.sessions.first?.items)
+        #expect(items.allSatisfy { $0.excluded.isEmpty })
+        // Past results keep the comparison they were scored with.
+        #expect(items.allSatisfy { $0.outcome?.result.outcome == .pass })
+        #expect(items[1].outcome?.result.alignment?.words[2].status == .excluded(heard: "kern"))
+    }
+
+    @Test func staleExclusionsAreIgnored() async throws {
+        let database = try await seededDatabase()
+        let id = try await sentenceId("a1.dbg_kaffee.1", in: database)
+        let annotation = try await database.writer.read { db in try #require(try Sentence.fetchOne(db, key: id)).decodedAnnotation() }
+        func excluded(_ rows: [ExcludedToken], entries: Set<Int> = [3]) async throws -> Set<Int> {
+            try await database.writer.write { db in
+                try db.execute(sql: "DELETE FROM excluded_token")
+                for row in rows { try row.insert(db) }
+                return try PracticeStore.excludedTokens(sentenceId: id, annotation: annotation, entryTokens: entries, db: db)
+            }
+        }
+        #expect(try await excluded([ExcludedToken(sentenceId: id, token: 2, form: "gern", createdAt: 1)]) == [2])
+        // The sentence changed in a seed update.
+        #expect(try await excluded([ExcludedToken(sentenceId: id, token: 2, form: "gerne", createdAt: 1)]).isEmpty)
+        // The token became an entry.
+        #expect(try await excluded([ExcludedToken(sentenceId: id, token: 2, form: "gern", createdAt: 1)], entries: [2, 3]).isEmpty)
+        // A function word or a token out of range.
+        #expect(try await excluded([ExcludedToken(sentenceId: id, token: 0, form: "Ich", createdAt: 1),
+                                    ExcludedToken(sentenceId: id, token: 9, form: "x", createdAt: 1)]).isEmpty)
+    }
+
+    @Test func rePracticeWritesOnlyTheExclusion() async throws {
+        let database = try await seededDatabase()
+        _ = try await kaffeeSession(database)
+        let store = PracticeStore(database: database)
+        let sessionId = try #require(try await store.activeSession())
+        let item = try #require(try await store.nextItem(inSession: sessionId))
+        let replay = PracticeEngine(replaying: [item], database: database, recognizer: SilentRecognizer(), speaker: SilentSpeaker())
+        await replay.start(prepareSpeech: false)
+        await replay.submit(heard: "Ich trinke kern Kaffee", skipped: false)
+        await replay.toggleExclusion(try word(replay, 2))
+        #expect(replay.outcome?.result.outcome == .pass)
+        #expect(replay.replayResults == [.pass])
+        #expect(try await exclusions(database).map(\.token) == [2])
+        #expect(try await events(database).isEmpty)
+    }
+}
+
 struct PracticeSelectionTests {
     private func seed(_ id: String, _ level: CEFRLevel, _ origin: SeedOrigin = .bundled) -> SeedImport {
         SeedImport(seedId: id, title: id, level: level, version: 1, origin: origin, entryCount: 0, sentenceCount: 0, importedAt: 0)

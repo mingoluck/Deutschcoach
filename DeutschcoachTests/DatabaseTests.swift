@@ -11,7 +11,7 @@ struct MigrationTests {
         }
         let expected: Set = [
             "seed_import", "entry", "sentence", "sentence_entry",
-            "progress", "practice_event", "session", "session_item",
+            "progress", "practice_event", "session", "session_item", "excluded_token",
             "idx_entry", "idx_sentence", "idx_sentence_seed",
         ]
         #expect(names == expected)
@@ -30,7 +30,7 @@ struct MigrationTests {
         _ = try AppDatabase(queue)
         _ = try AppDatabase(queue)
         let applied = try queue.read { db in try AppDatabase.migrator.appliedMigrations(db) }
-        #expect(applied == ["v1", "v2", "v3", "v4", "v5"])
+        #expect(applied == ["v1", "v2", "v3", "v4", "v5", "v6"])
     }
 
     @Test func v3DropsTheVersion01TablesAndTheirData() throws {
@@ -468,8 +468,13 @@ struct ClearDataTests {
             try Progress(sentenceId: sentenceId, level: 2, lastSeenAt: 1).insert(db)
             var event = PracticeEvent(ts: 1, sessionId: session.id, sentenceId: sentenceId, mode: .shadow, outcome: .pass)
             try event.insert(db)
+            try ExcludedToken(sentenceId: sentenceId, token: 0, form: "x", createdAt: 1).insert(db)
         }
         return database
+    }
+
+    private func exclusionCount(_ database: AppDatabase) async throws -> Int {
+        try await database.writer.read { db in try ExcludedToken.fetchCount(db) }
     }
 
     @Test func clearingRecordsKeepsContent() async throws {
@@ -480,6 +485,8 @@ struct ClearDataTests {
         #expect(stats.practiceEvents == 0 && stats.sessions == 0)
         #expect(stats.progress[Fixture.seedId]?.total == 12 && stats.seeds.first?.entryCount == 14)
         #expect(stats.seeds.map(\.seedId) == ["debug_a1"])
+        // Excluded words concern recognition, not progress (§2.6).
+        #expect(try await exclusionCount(database) == 1)
     }
 
     @Test func resetDeletesEverythingAndContentCanBeImportedAgain() async throws {
@@ -487,6 +494,7 @@ struct ClearDataTests {
         try await database.resetAllData()
         let empty = try await database.libraryStats()
         #expect(empty.totalSentences == 0 && empty.seeds.isEmpty && empty.practiceEvents == 0)
+        #expect(try await exclusionCount(database) == 0)
 
         let v1 = try Fixture.writeTemporary(try Fixture.seed())
         defer { try? FileManager.default.removeItem(at: v1) }

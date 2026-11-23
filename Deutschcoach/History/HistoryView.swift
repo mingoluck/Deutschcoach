@@ -145,8 +145,33 @@ struct HistoryView: View {
                 if let outcome = item.outcome {
                     ResultView(outcome: outcome)
                 }
+                if !item.excluded.isEmpty {
+                    excludedWords(item)
+                }
             }
             .padding(.vertical, 8)
         }
+    }
+
+    /// §6: the words currently excluded in the sentence, each with a button to check it again.
+    private func excludedWords(_ item: HistoryItem) -> some View {
+        HStack(spacing: 8) {
+            Text("Not checked:").foregroundStyle(.secondary)
+            ForEach(item.excluded, id: \.self) { token in
+                let form = item.annotation.words[token].form
+                HStack(spacing: 2) {
+                    Text(verbatim: form)
+                    Button {
+                        Task { await history.removeExclusion(sentenceId: item.sentence.id, token: token) }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .help("Check this word again")
+                }
+            }
+        }
+        .font(.callout)
     }
 }

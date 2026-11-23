@@ -33,6 +33,9 @@ nonisolated final class AppDatabase: Sendable {
         migrator.registerMigration("v5") { db in
             try db.execute(sql: Schema.v5)
         }
+        migrator.registerMigration("v6") { db in
+            try db.execute(sql: Schema.v6)
+        }
         return migrator
     }
 }

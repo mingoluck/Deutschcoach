@@ -15,6 +15,10 @@ nonisolated struct PracticeItem: Sendable, Equatable {
     var blanks: [Int]
     /// Austrian or Swiss entries of the sentence, shown as a tag (§3.3).
     var regional: [RegionalEntry] = []
+    /// Tokens of the sentence's entries, in every mode; they can never be excluded (§3.4).
+    var entryTokens: Set<Int> = []
+    /// Tokens the user excluded from checking in this sentence (§3.4).
+    var excluded: Set<Int> = []
 
     func translation(for language: String) -> String {
         sentence.translation(for: language) ?? ""
@@ -45,6 +49,14 @@ nonisolated struct AnswerRecord: Sendable, Equatable {
     var top: String? = nil
     var engine: String?
     var mismatched: [Int]
+    /// Annotation tokens not checked because the user excluded them (§3.4).
+    var excluded: [Int] = []
+
+    var detail: PracticeEventDetail {
+        PracticeEventDetail(heard: heard, top: top, engine: engine, reason: reason,
+                            mismatched: mismatched.isEmpty ? nil : mismatched,
+                            excluded: excluded.isEmpty ? nil : excluded)
+    }
 }
 
 /// Database side of practice: sessions, answers, progress (DESIGN.md §2.2, §3).
@@ -106,10 +118,58 @@ nonisolated struct PracticeStore: Sendable {
         guard let sentence = try Sentence.fetchOne(db, key: item.sentenceId) else {
             throw DatabaseError(message: "sentence \(item.sentenceId) is missing")
         }
-        let blanks = item.mode == .cloze ? try clozeBlanks(sentenceId: item.sentenceId, db: db) : []
+        let annotation = try sentence.decodedAnnotation()
+        let entryTokens = try clozeBlanks(sentenceId: item.sentenceId, db: db)
         return PracticeItem(sessionId: item.sessionId, position: item.position, mode: item.mode, sentence: sentence,
-                            annotation: try sentence.decodedAnnotation(), blanks: blanks,
-                            regional: try RegionalEntry.load(sentenceId: item.sentenceId, db: db))
+                            annotation: annotation, blanks: item.mode == .cloze ? entryTokens : [],
+                            regional: try RegionalEntry.load(sentenceId: item.sentenceId, db: db),
+                            entryTokens: Set(entryTokens),
+                            excluded: try excludedTokens(sentenceId: sentence.id, annotation: annotation,
+                                                         entryTokens: Set(entryTokens), db: db))
+    }
+
+    // MARK: - Excluded words (§3.4)
+
+    /// The user's exclusions that still apply: the token keeps its stored form, and it may be
+    /// excluded at all (a seed update may have changed the sentence or linked a new entry).
+    static func excludedTokens(sentenceId: Int64, annotation: SentenceAnnotation, entryTokens: Set<Int>,
+                               db: Database) throws -> Set<Int> {
+        let rows = try ExcludedToken.filter(Column("sentence_id") == sentenceId).fetchAll(db)
+        return Set(rows.filter { row in
+            ExcludedWords.canExclude(row.token, in: annotation, entryTokens: entryTokens)
+                && annotation.words[row.token].form == row.form
+        }.map(\.token))
+    }
+
+    /// Adds or removes the exclusion of a token of the item's sentence.
+    func setExcluded(_ excluded: Bool, token: Int, in item: PracticeItem) async throws {
+        let ts = timestamp
+        try await database.writer.write { db in
+            if excluded {
+                try ExcludedToken(sentenceId: item.sentence.id, token: token, form: item.annotation.words[token].form,
+                                  createdAt: ts).upsert(db)
+            } else {
+                _ = try ExcludedToken.deleteOne(db, key: ["sentence_id": item.sentence.id, "token": token])
+            }
+        }
+    }
+
+    /// Removes an exclusion from the history (§6).
+    func removeExclusion(sentenceId: Int64, token: Int) async throws {
+        try await database.writer.write { db in
+            _ = try ExcludedToken.deleteOne(db, key: ["sentence_id": sentenceId, "token": token])
+        }
+    }
+
+    /// Rewrites the outcome and detail of the answer on screen after an exclusion changed, and
+    /// recomputes progress, in one transaction. The only change ever made to an event (§3.4).
+    func amend(eventId: Int64, sentenceId: Int64, with answer: AnswerRecord) async throws {
+        let detailJSON = String(decoding: try JSONEncoder().encode(answer.detail), as: UTF8.self)
+        try await database.writer.write { db in
+            try db.execute(sql: "UPDATE practice_event SET outcome = ?, detail = ? WHERE id = ? AND sentence_id = ?",
+                           arguments: [answer.outcome.rawValue, detailJSON, eventId, sentenceId])
+            try Self.recomputeProgress(sentenceId: sentenceId, db: db)
+        }
     }
 
     /// §3.2: the tokens of every entry linked to the sentence, in order.
@@ -155,23 +215,27 @@ nonisolated struct PracticeStore: Sendable {
     /// Returns whether the session is done.
     @discardableResult
     func record(_ answer: AnswerRecord, for item: PracticeItem) async throws -> Bool {
+        try await recordAnswer(answer, for: item).sessionDone
+    }
+
+    /// As `record`, also returning the new event's id (to amend it, §3.4).
+    func recordAnswer(_ answer: AnswerRecord, for item: PracticeItem) async throws -> (sessionDone: Bool, eventId: Int64) {
         let ts = timestamp
-        let detail = PracticeEventDetail(heard: answer.heard, top: answer.top, engine: answer.engine, reason: answer.reason,
-                                         mismatched: answer.mismatched.isEmpty ? nil : answer.mismatched)
-        let detailJSON = String(decoding: try JSONEncoder().encode(detail), as: UTF8.self)
+        let detailJSON = String(decoding: try JSONEncoder().encode(answer.detail), as: UTF8.self)
         return try await database.writer.write { db in
             var event = PracticeEvent(ts: ts, sessionId: item.sessionId, sentenceId: item.sentence.id,
                                       mode: item.mode, outcome: answer.outcome, detail: detailJSON)
             try event.insert(db)
+            guard let eventId = event.id else { throw DatabaseError(message: "inserted event has no id") }
             try Self.recomputeProgress(sentenceId: item.sentence.id, db: db)
             let status: ItemStatus = answer.reason == .skipped ? .skipped : .done
             try db.execute(sql: "UPDATE session_item SET status = ? WHERE session_id = ? AND position = ?",
                            arguments: [status.rawValue, item.sessionId, item.position])
             let pending = try SessionItem.filter(Column("session_id") == item.sessionId && Column("status") == ItemStatus.pending.rawValue).fetchCount(db)
-            guard pending == 0 else { return false }
+            guard pending == 0 else { return (false, eventId) }
             try db.execute(sql: "UPDATE session SET status = 'done', finished_at = ? WHERE id = ?", arguments: [ts, item.sessionId])
             try Self.pruneHistory(db)
-            return true
+            return (true, eventId)
         }
     }
 

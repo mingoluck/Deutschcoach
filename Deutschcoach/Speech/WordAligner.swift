@@ -11,11 +11,13 @@ nonisolated struct Alignment: Sendable, Equatable {
         /// A foreign name, which is not checked (DESIGN.md §3.4). The last word of a run of
         /// names carries what was heard in place of the whole run; the others carry nil.
         case name(heard: String?)
+        /// A word the user excluded from checking (DESIGN.md §3.4), aligned like a foreign name.
+        case excluded(heard: String?)
 
         /// Whether the word counts as correct.
         var isAccepted: Bool {
             switch self {
-            case .match, .name: true
+            case .match, .name, .excluded: true
             case .substituted, .missing: false
             }
         }
@@ -26,6 +28,8 @@ nonisolated struct Alignment: Sendable, Equatable {
         var index: Int
         var text: String
         var status: Status
+        /// The annotation token this word stands for, when it has one (set by `AnswerMatcher`).
+        var token: Int? = nil
     }
 
     /// One entry per target token that contains a word; punctuation tokens are skipped.
@@ -129,8 +133,11 @@ nonisolated enum WordAligner {
     /// Aligns `heard` against target tokens. Tokens that normalize to nothing (punctuation) are
     /// not part of the result. Target words whose key is in `names` are foreign names: a run of
     /// them matches any 1 to 2×(run length) heard words (DESIGN.md §3.4), except words of the
-    /// sentence itself, which keeps a run from taking over a neighbor's word.
-    static func align(target tokens: [String], heard: String, names: Set<String> = []) -> Alignment {
+    /// sentence itself, which keeps a run from taking over a neighbor's word. Target words whose
+    /// index is in `unchecked` (words the user excluded) are aligned the same way and join a run
+    /// with adjacent names.
+    static func align(target tokens: [String], heard: String, names: Set<String> = [],
+                      unchecked: Set<Int> = []) -> Alignment {
         let target: [(index: Int, text: String, key: String)] = tokens.enumerated().compactMap { index, token in
             let key = normalize(token)
             return key.isEmpty ? nil : (index, token, key)
@@ -138,21 +145,22 @@ nonisolated enum WordAligner {
         // Keep the heard words' original spelling for display.
         let heardTokens = heardTokens(heard)
 
-        // Alignment units: a single word, or a run of consecutive foreign names.
+        // Alignment units: a single word, or a run of consecutive foreign names / excluded words.
+        func isUnchecked(_ t: Int) -> Bool { names.contains(target[t].key) || unchecked.contains(target[t].index) }
         var units: [(range: Range<Int>, isName: Bool)] = []
         var start = 0
         while start < target.count {
             var end = start + 1
-            let isName = names.contains(target[start].key)
+            let isName = isUnchecked(start)
             if isName {
-                while end < target.count, names.contains(target[end].key) { end += 1 }
+                while end < target.count, isUnchecked(end) { end += 1 }
             }
             units.append((start..<end, isName))
             start = end
         }
 
         let n = units.count, m = heardTokens.count
-        let sentenceWords = Set(target.map(\.key)).subtracting(names)
+        let sentenceWords = Set(target.indices.filter { !isUnchecked($0) }.map { target[$0].key })
         // Heard words a run of names may stand for.
         func nameLengths(_ u: Int, from j: Int) -> Range<Int> {
             var longest = 0
@@ -191,8 +199,9 @@ nonisolated enum WordAligner {
                         let exact = said.map(\.key) == target[range].map(\.key)
                         let heardText = said.map(\.text).joined(separator: " ")
                         for t in range {
+                            let shown = t == range.upperBound - 1 ? heardText : nil
                             let status: Alignment.Status = exact ? .match
-                                : .name(heard: t == range.upperBound - 1 ? heardText : nil)
+                                : unchecked.contains(target[t].index) ? .excluded(heard: shown) : .name(heard: shown)
                             words.append(.init(index: target[t].index, text: target[t].text, status: status))
                         }
                         u += 1; j += k
@@ -225,9 +234,10 @@ nonisolated enum WordAligner {
     /// Aligns two texts that are tokenized the same way, digits and clock times included, so that
     /// `um 15.30 Uhr` in a sentence matches `um 15:30 Uhr` or `um fünfzehn Uhr dreißig` heard
     /// (DESIGN.md §3.4). Word indices refer to the expanded words of `expected`.
-    static func align(expected: String, heard: String, names: Set<String> = []) -> Alignment {
+    static func align(expected: String, heard: String, names: Set<String> = [],
+                      unchecked: Set<Int> = []) -> Alignment {
         let expectedWords = heardTokens(expected)
-        var alignment = align(target: expectedWords.map(\.key), heard: heard, names: names)
+        var alignment = align(target: expectedWords.map(\.key), heard: heard, names: names, unchecked: unchecked)
         // Show the words as written in `expected` (an expanded number shows its spelled-out word).
         for offset in alignment.words.indices {
             let word = alignment.words[offset]

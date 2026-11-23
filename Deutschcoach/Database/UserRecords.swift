@@ -72,6 +72,23 @@ nonisolated struct PracticeEventDetail: Codable, Sendable, Equatable {
     var reason: NotAttemptedReason?
     /// Token indices of the sentence that did not match.
     var mismatched: [Int]?
+    /// Annotation token indices not checked in this answer because the user excluded them.
+    var excluded: [Int]? = nil
+}
+
+/// A word the user excluded from checking in one sentence (DESIGN.md §3.4).
+nonisolated struct ExcludedToken: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+    static let databaseTableName = "excluded_token"
+    static let databaseColumnDecodingStrategy = DatabaseColumnDecodingStrategy.convertFromSnakeCase
+    static let databaseColumnEncodingStrategy = DatabaseColumnEncodingStrategy.convertToSnakeCase
+
+    var sentenceId: Int64
+    /// Index into the sentence's annotation words.
+    var token: Int
+    /// The token's form when excluded; the exclusion applies only while it still matches.
+    var form: String
+    /// Unix time in seconds.
+    var createdAt: Int64
 }
 
 nonisolated struct Session: Codable, Sendable, Equatable, FetchableRecord, MutablePersistableRecord {

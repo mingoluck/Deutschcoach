@@ -97,6 +97,8 @@ nonisolated extension AppDatabase {
     func resetAllData() async throws {
         try await writer.write { db in
             try Self.deleteUserLayer(db)
+            // Excluded words survive clearing practice records, but not a reset (§2.6).
+            try db.execute(sql: "DELETE FROM excluded_token")
             for table in ["sentence_entry", "sentence", "entry", "seed_import"] {
                 try db.execute(sql: "DELETE FROM \(table)")
             }

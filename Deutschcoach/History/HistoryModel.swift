@@ -69,5 +69,17 @@ final class HistoryModel {
     func endReplay() {
         replay?.interrupt()
         replay = nil
+        // Words may have been excluded during the re-practice (§3.6).
+        Task { await reload() }
+    }
+
+    /// §6: checks an excluded word of a sentence again; past results keep their comparison.
+    func removeExclusion(sentenceId: Int64, token: Int) async {
+        do {
+            try await PracticeStore(database: database).removeExclusion(sentenceId: sentenceId, token: token)
+            await reload()
+        } catch {
+            loadError = error.localizedDescription
+        }
     }
 }

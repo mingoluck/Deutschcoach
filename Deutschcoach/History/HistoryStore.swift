@@ -18,6 +18,8 @@ nonisolated struct HistoryItem: Sendable, Equatable, Identifiable {
     var regional: [RegionalEntry] = []
     /// The scored answer; nil when the item has no event (e.g. an unanswered item).
     var outcome: ScoredAnswer?
+    /// Tokens the user currently excludes in this sentence (§3.4), listed with a remove button.
+    var excluded: [Int] = []
 
     var id: Key { Key(sessionId: sessionId, position: position) }
 }
@@ -60,10 +62,14 @@ nonisolated struct HistoryStore: Sendable {
     func practiceItems(_ items: [HistoryItem]) async throws -> [PracticeItem] {
         try await database.writer.read { db in
             try items.map { item in
-                PracticeItem(sessionId: item.sessionId, position: item.position, mode: item.mode,
-                             sentence: item.sentence, annotation: item.annotation,
-                             blanks: item.mode == .cloze ? try PracticeStore.clozeBlanks(sentenceId: item.sentence.id, db: db) : [],
-                             regional: item.regional)
+                let entryTokens = try PracticeStore.clozeBlanks(sentenceId: item.sentence.id, db: db)
+                return PracticeItem(sessionId: item.sessionId, position: item.position, mode: item.mode,
+                                    sentence: item.sentence, annotation: item.annotation,
+                                    blanks: item.mode == .cloze ? entryTokens : [],
+                                    regional: item.regional, entryTokens: Set(entryTokens),
+                                    excluded: try PracticeStore.excludedTokens(sentenceId: item.sentence.id,
+                                                                               annotation: item.annotation,
+                                                                               entryTokens: Set(entryTokens), db: db))
             }
         }
     }
@@ -80,15 +86,20 @@ nonisolated struct HistoryStore: Sendable {
         var outcome: ScoredAnswer?
         if let event {
             let detail = event.detail.flatMap { try? JSONDecoder().decode(PracticeEventDetail.self, from: Data($0.utf8)) }
-            // The comparison is recomputed from the stored transcription, as on the practice screen.
+            // The comparison is recomputed from the stored transcription, as on the practice screen,
+            // with the words excluded at the time of the answer (§3.4).
             var result = AnswerMatcher.score(de: sentence.de, spoken: sentence.spoken, heard: detail?.heard,
                                              skipped: detail?.reason == .skipped,
-                                             names: annotation.foreignNames)
+                                             names: annotation.foreignNames, annotation: annotation,
+                                             excluded: Set(detail?.excluded ?? []))
             result.outcome = event.outcome
-            outcome = ScoredAnswer(heard: detail?.heard, result: result)
+            outcome = ScoredAnswer(heard: detail?.heard, top: detail?.top, result: result)
         }
+        let entryTokens = Set(try PracticeStore.clozeBlanks(sentenceId: sentence.id, db: db))
         return HistoryItem(sessionId: item.sessionId, position: item.position, mode: item.mode, sentence: sentence,
                            annotation: annotation,
-                           regional: try RegionalEntry.load(sentenceId: sentence.id, db: db), outcome: outcome)
+                           regional: try RegionalEntry.load(sentenceId: sentence.id, db: db), outcome: outcome,
+                           excluded: try PracticeStore.excludedTokens(sentenceId: sentence.id, annotation: annotation,
+                                                                      entryTokens: entryTokens, db: db).sorted())
     }
 }

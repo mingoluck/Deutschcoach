@@ -194,7 +194,10 @@ struct PracticeContent: View {
                     .foregroundStyle(.secondary)
             case .result:
                 if let outcome = engine.outcome {
-                    ResultView(outcome: outcome)
+                    ResultView(outcome: outcome, exclusion: .init(
+                        canToggle: { engine.canToggleExclusion($0) },
+                        toggle: { word in Task { await engine.toggleExclusion(word) } }
+                    ))
                 }
             }
         }
@@ -248,7 +251,15 @@ struct PracticeContent: View {
 
 /// The one-line result and, for a wrong answer, the sentence with the mismatched words marked.
 struct ResultView: View {
+    /// Clicking words of the comparison to exclude them or check them again (§3.4).
+    struct Exclusion {
+        var canToggle: (Alignment.Word) -> Bool
+        var toggle: (Alignment.Word) -> Void
+    }
+
     let outcome: ScoredAnswer
+    /// Nil where the result is read-only (history).
+    var exclusion: Exclusion? = nil
 
     var body: some View {
         let (symbol, color, text) = Self.summary(outcome.result)
@@ -256,8 +267,9 @@ struct ResultView: View {
             Label(text, systemImage: symbol)
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(color)
-            if outcome.result.outcome == .fail, let alignment = outcome.result.alignment {
-                Text(alignment.attributedText).font(.title3)
+            if let alignment = outcome.result.alignment,
+               outcome.result.outcome == .fail || alignment.hasExcludedMismatch {
+                comparison(alignment)
                 if !alignment.extra.isEmpty {
                     Text("Extra: \(alignment.extra.joined(separator: " "))")
                         .foregroundStyle(.secondary)
@@ -267,6 +279,38 @@ struct ResultView: View {
                 heard
             }
         }
+    }
+
+    @ViewBuilder
+    private func comparison(_ alignment: Alignment) -> some View {
+        if let exclusion {
+            WordFlowLayout(rowSpacing: 4) {
+                ForEach(Array(alignment.words.enumerated()), id: \.offset) { _, word in
+                    let piece = Text(word.attributedText).font(.title3)
+                    Group {
+                        if exclusion.canToggle(word) {
+                            Button { exclusion.toggle(word) } label: {
+                                piece
+                                    .padding(.horizontal, 4)
+                                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+                            }
+                            .buttonStyle(.plain)
+                            .pointerStyle(.link)
+                            .help(Self.isExcluded(word) ? "Click to check this word again" : "Click to stop checking this word")
+                        } else {
+                            piece
+                        }
+                    }
+                    .padding(.trailing, 5)
+                }
+            }
+        } else {
+            Text(alignment.attributedText).font(.title3)
+        }
+    }
+
+    private static func isExcluded(_ word: Alignment.Word) -> Bool {
+        if case .excluded = word.status { true } else { false }
     }
 
     @ViewBuilder

@@ -75,8 +75,11 @@ final class PracticeEngine {
     private var sessionId: Int64?
     private var sessionDone = false
     private var transcription: Task<Transcript, any Error>?
-    /// The sentences of a temporary re-practice (§3.6); nil for normal practice.
-    private let replayItems: [PracticeItem]?
+    /// The event of the answer on screen, which an exclusion may amend (§3.4).
+    private var eventId: Int64?
+    /// The sentences of a temporary re-practice (§3.6); nil for normal practice. Exclusions
+    /// made during the re-practice are kept in them for "Again".
+    private var replayItems: [PracticeItem]?
     private var replayIndex = 0
 
     init(
@@ -256,6 +259,7 @@ final class PracticeEngine {
     private func show(_ next: PracticeItem, progress: (answered: Int, total: Int)) {
         item = next
         outcome = nil
+        eventId = nil
         liveText = ""
         speechError = nil
         step = .prompt
@@ -376,7 +380,8 @@ final class PracticeEngine {
     func submit(transcript: Transcript?, skipped: Bool) async {
         guard let item, step != .result else { return }
         let scored = AnswerMatcher.score(de: item.sentence.de, spoken: item.sentence.spoken, transcript: transcript,
-                                         skipped: skipped, names: item.annotation.foreignNames)
+                                         skipped: skipped, names: item.annotation.foreignNames,
+                                         annotation: item.annotation, excluded: item.excluded)
         let result = scored.result
         logger.info("Sentence #\(item.sentence.id) (\(item.mode.rawValue, privacy: .public)): \(result.outcome.rawValue, privacy: .public)")
         if let replayItems {
@@ -389,14 +394,59 @@ final class PracticeEngine {
         }
         let answer = AnswerRecord(
             outcome: result.outcome, reason: result.reason, heard: scored.heard, top: scored.top,
-            engine: transcript == nil ? nil : recognizer.engineName, mismatched: result.mismatched
+            engine: transcript == nil ? nil : recognizer.engineName, mismatched: result.mismatched,
+            excluded: result.alignment == nil ? [] : item.excluded.sorted()
         )
         do {
-            sessionDone = try await store.record(answer, for: item)
+            let recorded = try await store.recordAnswer(answer, for: item)
+            sessionDone = recorded.sessionDone
+            eventId = recorded.eventId
             if sessionDone { onSessionFinished?() }
             if let sessionId { progress = try await store.progress(ofSession: sessionId) }
             library = try await store.libraryProgress(seedId: item.sentence.seedId)
             showResult(scored, for: item)
+        } catch {
+            fail(error)
+        }
+    }
+
+    // MARK: - Excluding words (§3.4)
+
+    /// Whether a word of the comparison on screen can be clicked: a mismatched content word that
+    /// is not an entry, to exclude it, or an excluded word, to check it again.
+    func canToggleExclusion(_ word: Alignment.Word) -> Bool {
+        guard step == .result, let item, let token = word.token,
+              let result = outcome?.result, result.outcome != .notAttempted else { return false }
+        if case .excluded = word.status { return true }
+        return !word.status.isAccepted && ExcludedWords.canExclude(token, in: item.annotation, entryTokens: item.entryTokens)
+    }
+
+    /// Excludes a word of the answer on screen, or checks it again: stores the exclusion for
+    /// this sentence, scores the shown transcript again and amends the answer's event, with
+    /// progress recomputed. Re-practice writes only the exclusion (§3.6).
+    func toggleExclusion(_ word: Alignment.Word) async {
+        guard canToggleExclusion(word), var item, let token = word.token, let shown = outcome, let heard = shown.heard
+        else { return }
+        let excluding = !item.excluded.contains(token)
+        do {
+            try await store.setExcluded(excluding, token: token, in: item)
+            if excluding { item.excluded.insert(token) } else { item.excluded.remove(token) }
+            self.item = item
+            let result = AnswerMatcher.score(de: item.sentence.de, spoken: item.sentence.spoken, heard: heard,
+                                             names: item.annotation.foreignNames, annotation: item.annotation,
+                                             excluded: item.excluded)
+            outcome = ScoredAnswer(heard: heard, top: shown.top, result: result)
+            if replayItems != nil {
+                replayItems?[replayIndex] = item
+                if !replayResults.isEmpty { replayResults[replayResults.count - 1] = result.outcome }
+                return
+            }
+            guard let eventId else { return }
+            let answer = AnswerRecord(outcome: result.outcome, reason: result.reason, heard: heard, top: shown.top,
+                                      engine: recognizer.engineName, mismatched: result.mismatched,
+                                      excluded: item.excluded.sorted())
+            try await store.amend(eventId: eventId, sentenceId: item.sentence.id, with: answer)
+            library = try await store.libraryProgress(seedId: item.sentence.seedId)
         } catch {
             fail(error)
         }

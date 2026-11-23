@@ -291,4 +291,15 @@ ALTER TABLE new_session_item RENAME TO session_item;
 
 CREATE INDEX idx_sentence_seed ON sentence(seed_id, status);
 """
+
+    /// M15: words the user excluded from checking, per sentence (DESIGN.md §3.4).
+    static let v6 = """
+CREATE TABLE excluded_token (
+  sentence_id INTEGER NOT NULL REFERENCES sentence(id),
+  token       INTEGER NOT NULL,        -- index into the sentence's annotation words
+  form        TEXT NOT NULL,           -- the token's form when excluded; applies only while it still matches
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (sentence_id, token)
+);
+"""
 }
