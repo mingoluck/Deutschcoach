@@ -54,7 +54,15 @@ nonisolated enum WordAligner {
             // A lone 1 stands for any form of "ein" (1 km = einen Kilometer); see `matches`.
             return number == 1 && kept == "1" ? digitOne : spellOut(number)
         }
-        return unitWords[kept] ?? kept
+        return unitWords[kept] ?? droppingOptionalEin(kept)
+    }
+
+    /// "hundert" and "tausend" may be said with or without a leading "ein" (101 = einhunderteins
+    /// or hunderteins, 1100 = (ein)tausend(ein)hundert); the key drops it.
+    private static func droppingOptionalEin(_ key: String) -> String {
+        var key = key.replacingOccurrences(of: "tausendeinhundert", with: "tausendhundert")
+        if key.hasPrefix("einhundert") || key.hasPrefix("eintausend") { key.removeFirst(3) }
+        return key
     }
 
     /// Key of the digit 1 written by the recognizer. It is not a German word, and normalizing it
@@ -264,7 +272,7 @@ nonisolated enum WordAligner {
         formatter.numberStyle = .spellOut
         let spelled = formatter.string(from: NSNumber(value: number)) ?? String(number)
         // Spelled-out numbers may contain soft hyphens or spaces; compare letters only.
-        return normalizeLetters(spelled)
+        return droppingOptionalEin(normalizeLetters(spelled))
     }
 
     private static func normalizeLetters(_ text: String) -> String {

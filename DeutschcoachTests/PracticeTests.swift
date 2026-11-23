@@ -115,6 +115,13 @@ struct AnswerMatcherTests {
         #expect(score(de, "Ich schwimme jeden Tag eine Kilometer").outcome == .fail)
         #expect(score("Ich brauche ein Kilo Kartoffeln.", "Ich brauche 1 kg Kartoffeln").outcome == .pass)
         #expect(score("Ich möchte zweihundert Gramm Käse.", "Ich möchte 200 g Käse").outcome == .pass)
+        // "ein" before hundert / tausend is optional.
+        #expect(score("Ich wohne in Zimmer hunderteins.", "Ich wohne in Zimmer 101.").outcome == .pass)
+        #expect(score("Ich wohne in Zimmer einhunderteins.", "Ich wohne in Zimmer hunderteins").outcome == .pass)
+        #expect(score("Das kostet tausendeinhundert Euro.", "Das kostet 1100 €").outcome == .pass)
+        #expect(score("Das kostet tausendhundert Euro.", "Das kostet eintausendeinhundert Euro").outcome == .pass)
+        #expect(score("Das kostet zweitausendhundert Euro.", "Das kostet 2100 €").outcome == .pass)
+        #expect(score("Ich wohne in Zimmer hunderteins.", "Ich wohne in Zimmer 102").outcome == .fail)
         #expect(score("Ich trinke jeden Tag zwei Liter Wasser.", "Ich trinke jeden Tag 2 l Wasser").outcome == .pass)
         #expect(score("Der Tisch ist zwei Meter lang.", "Der Tisch ist 2 m lang").outcome == .pass)
         #expect(score("Ich brauche ein Kilogramm Mehl.", "Ich brauche ein Kilo Mehl").outcome == .pass)
