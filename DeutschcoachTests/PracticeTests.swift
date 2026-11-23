@@ -147,6 +147,70 @@ struct AnswerMatcherTests {
     }
 }
 
+// MARK: - Alternative transcriptions (DESIGN.md §3.4)
+
+struct AlternativesTests {
+    private func transcript(_ segments: [[String]]) -> Transcript {
+        let text = segments.map { $0[0] }.joined().trimmingCharacters(in: .whitespaces)
+        return Transcript(text: text, words: [], engine: "test", segments: segments)
+    }
+
+    private func score(_ de: String, spoken: String? = nil, _ segments: [[String]]) -> ScoredAnswer {
+        AnswerMatcher.score(de: de, spoken: spoken, transcript: transcript(segments))
+    }
+
+    @Test func aLowerRankedAlternativePasses() {
+        let scored = score("Familie Szymanski wohnt in Itzehoe.",
+                           [["Familie Szymanski"], [" wohnt in"], [" Itzeho", " Itzehoe"]])
+        #expect(scored.result.outcome == .pass)
+        #expect(scored.heard == "Familie Szymanski wohnt in Itzehoe")
+        #expect(scored.top == "Familie Szymanski wohnt in Itzeho")
+    }
+
+    @Test func eachSegmentChoosesItsOwnAlternative() {
+        let scored = score("Er hat Kopfschmerzen und geht zum Zahnarzt.",
+                           [["Er hat Kopfweh", "Er hat Kopfschmerzen"], [" und zum Zahnarzt.", " und geht zum Zahnarzt."]])
+        #expect(scored.result.outcome == .pass)
+        #expect(scored.heard == "Er hat Kopfschmerzen und geht zum Zahnarzt.")
+    }
+
+    @Test func theFirstChoiceIsKeptWhenItIsBestOrTied() {
+        let exact = score("Das Auto ist rot.", [["Das Auto ist rot.", "Das Auto ist rat."]])
+        #expect(exact.result.outcome == .pass && exact.top == nil)
+        // Both alternatives have one difference: the higher-ranked one stays.
+        let tied = score("Das Auto ist rot.", [["Das Auto ist rat.", "Das Auto ist rut."]])
+        #expect(tied.result.outcome == .fail)
+        #expect(tied.heard == "Das Auto ist rat." && tied.top == nil)
+    }
+
+    @Test func withoutAMatchTheClosestAlternativeIsShown() {
+        let scored = score("Ich gebe dem Kind den Ball.", [["Ich gebe"], [" Kind Ball", " dem Kind Ball"]])
+        #expect(scored.result.outcome == .fail)
+        #expect(scored.heard == "Ich gebe dem Kind Ball")
+        #expect(scored.result.mismatched == [4])
+    }
+
+    @Test func alternativesMatchTheSpokenReading() {
+        let scored = score("Wir fahren um 12 Uhr ab.", spoken: "Wir fahren um zwölf Uhr ab.",
+                           [["Wir fahren um"], [" zwölfe Uhr ab", " zwölf Uhr ab"]])
+        #expect(scored.result.outcome == .pass)
+    }
+
+    @Test func noSpeechAndSkipIgnoreAlternatives() {
+        let silent = AnswerMatcher.score(de: "Das Auto ist rot.", spoken: nil,
+                                         transcript: Transcript(text: "", words: [], engine: "test", segments: [[""]]))
+        #expect(silent.result.reason == .noSpeech)
+        let skipped = AnswerMatcher.score(de: "Das Auto ist rot.", spoken: nil, transcript: nil, skipped: true)
+        #expect(skipped.result.reason == .skipped && skipped.heard == nil)
+    }
+
+    @Test func aPlainTranscriptIsScoredAsIs() {
+        let scored = AnswerMatcher.score(de: "Das Auto ist rot.", spoken: nil,
+                                         transcript: Transcript(text: "Das Auto ist rot", words: [], engine: "test"))
+        #expect(scored.result.outcome == .pass && scored.heard == "Das Auto ist rot" && scored.top == nil)
+    }
+}
+
 // MARK: - Foreign names (DESIGN.md §3.4)
 
 struct ForeignNameTests {
@@ -536,6 +600,27 @@ struct PracticeEngineTests {
         let failed = try #require(first.items.first { $0.outcome?.result.outcome == .fail })
         #expect(failed.outcome?.result.alignment?.extra == ["falsch"])
         #expect(first.items.contains { $0.outcome?.result.reason == .skipped })
+    }
+
+    @Test func alternativesAreScoredAndTheFirstChoiceKept() async throws {
+        let database = try await seededDatabase()
+        let engine = makeEngine(database)
+        await engine.start(prepareSpeech: false)
+        let item = try #require(engine.item)
+        let words = item.sentence.matchText.split(separator: " ").map(String.init)
+        let wrongLast = words.dropLast().joined(separator: " ") + " Quatsch"
+        let segments = [[words.dropLast().joined(separator: " ")], [" Quatsch", " " + words.last!]]
+        await engine.submit(transcript: Transcript(text: wrongLast, words: [], engine: "test", segments: segments), skipped: false)
+        #expect(engine.outcome?.result.outcome == .pass)
+        #expect(engine.outcome?.top == wrongLast)
+
+        try await database.writer.read { db throws in
+            let event = try #require(try PracticeEvent.fetchOne(db))
+            #expect(event.outcome == .pass)
+            let detail = try JSONDecoder().decode(PracticeEventDetail.self, from: Data(try #require(event.detail).utf8))
+            #expect(detail.heard == item.sentence.matchText)
+            #expect(detail.top == wrongLast)
+        }
     }
 
     @Test func resumesTheActiveSessionOnLaunch() async throws {

@@ -71,15 +71,17 @@ nonisolated final class AppleSpeechRecognizer: SpeechRecognizer {
         // Start consuming results before audio flows in.
         let collector = Task {
             var finalized = AttributedString()
+            var segments: [[String]] = []
             for try await result in transcriber.results {
                 if result.isFinal {
                     finalized += result.text
+                    segments.append(Self.alternatives(of: result.text, among: result.alternatives))
                     onVolatile(String(finalized.characters))
                 } else {
                     onVolatile(String((finalized + result.text).characters))
                 }
             }
-            return finalized
+            return (finalized, segments)
         }
 
         do {
@@ -101,11 +103,12 @@ nonisolated final class AppleSpeechRecognizer: SpeechRecognizer {
             throw error
         }
 
-        let text = try await collector.value
+        let (text, segments) = try await collector.value
         return Transcript(
             text: String(text.characters).trimmingCharacters(in: .whitespacesAndNewlines),
             words: Self.words(from: text),
-            engine: engineName
+            engine: engineName,
+            segments: segments
         )
     }
 
@@ -122,12 +125,23 @@ nonisolated final class AppleSpeechRecognizer: SpeechRecognizer {
         // Known engine behavior, with or without `fastResults`: on near-silence with faint room
         // noise it may output a stray word such as "you". Detecting "no valid speech"
         // (DESIGN.md §3.4) therefore cannot rely on an empty transcript alone.
+        //
+        // `alternativeTranscriptions` lets scoring pick a lower-ranked reading of the same audio
+        // (DESIGN.md §3.4). With `fastResults` an utterance is finalized in short segments
+        // (measured: 2–4 per sentence), each with 1–5 alternatives; live text is unaffected.
         return SpeechTranscriber(
             locale: locale,
             transcriptionOptions: [],
-            reportingOptions: [.volatileResults, .fastResults],
+            reportingOptions: [.volatileResults, .fastResults, .alternativeTranscriptions],
             attributeOptions: [.transcriptionConfidence]
         )
+    }
+
+    /// The ranked alternatives of a finalized segment, starting with its text (measured: the
+    /// German model gives 1–5 per segment, and the first equals the text).
+    private static func alternatives(of text: AttributedString, among alternatives: [AttributedString]) -> [String] {
+        let first = String(text.characters)
+        return [first] + alternatives.map { String($0.characters) }.filter { $0 != first }
     }
 
     /// Splits the transcription into words, carrying over the per-run confidence.

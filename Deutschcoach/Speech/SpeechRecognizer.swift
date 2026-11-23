@@ -17,10 +17,16 @@ nonisolated struct Transcript: Sendable, Equatable {
         var confidence: Double?
     }
 
+    /// The recognizer's first choice: the first alternative of every segment, concatenated.
     var text: String
     var words: [Word]
     /// Identifies the recognition engine; stored in `practice_event.detail` (DESIGN.md §2.2).
     var engine: String
+    /// The finalized segments of the utterance, each with its ranked alternatives (DESIGN.md
+    /// §3.4). The first alternative of a segment is its part of `text`; pieces keep their leading
+    /// spaces, so concatenating one alternative per segment gives a full transcript. Empty when
+    /// the engine reports no alternatives; `text` is then the only candidate.
+    var segments: [[String]] = []
 
     var isEmpty: Bool { words.isEmpty }
 }

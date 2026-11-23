@@ -344,7 +344,7 @@ final class PracticeEngine {
         do {
             let transcript = try await transcription.value
             liveText = transcript.text
-            await submit(heard: transcript.text, skipped: false)
+            await submit(transcript: transcript, skipped: false)
         } catch {
             speechFailed(error)
         }
@@ -364,31 +364,39 @@ final class PracticeEngine {
         speechError = error.localizedDescription
     }
 
-    /// Scores an answer and writes it (§3.4). `heard` is the final transcription; nil when
-    /// skipped. Internal so tests can answer without audio.
+    /// Scores a plain transcription without alternatives; nil when skipped. Internal so tests
+    /// can answer without audio.
     func submit(heard: String?, skipped: Bool) async {
+        await submit(transcript: heard.map { Transcript(text: $0, words: [], engine: recognizer.engineName) },
+                     skipped: skipped)
+    }
+
+    /// Scores an answer and writes it (§3.4). `transcript` is the final recognition result; nil
+    /// when skipped. Internal so tests can answer with scripted alternatives.
+    func submit(transcript: Transcript?, skipped: Bool) async {
         guard let item, step != .result else { return }
-        let result = AnswerMatcher.score(de: item.sentence.de, spoken: item.sentence.spoken, heard: heard, skipped: skipped,
-                                        names: item.annotation.foreignNames)
+        let scored = AnswerMatcher.score(de: item.sentence.de, spoken: item.sentence.spoken, transcript: transcript,
+                                         skipped: skipped, names: item.annotation.foreignNames)
+        let result = scored.result
         logger.info("Sentence #\(item.sentence.id) (\(item.mode.rawValue, privacy: .public)): \(result.outcome.rawValue, privacy: .public)")
         if let replayItems {
             // §3.6: scored and shown, never written.
             replayResults.append(result.outcome)
             sessionDone = replayIndex == replayItems.count - 1
             progress = (replayIndex + 1, replayItems.count)
-            showResult(ScoredAnswer(heard: heard, result: result), for: item)
+            showResult(scored, for: item)
             return
         }
         let answer = AnswerRecord(
-            outcome: result.outcome, reason: result.reason, heard: heard,
-            engine: heard == nil ? nil : recognizer.engineName, mismatched: result.mismatched
+            outcome: result.outcome, reason: result.reason, heard: scored.heard, top: scored.top,
+            engine: transcript == nil ? nil : recognizer.engineName, mismatched: result.mismatched
         )
         do {
             sessionDone = try await store.record(answer, for: item)
             if sessionDone { onSessionFinished?() }
             if let sessionId { progress = try await store.progress(ofSession: sessionId) }
             library = try await store.libraryProgress(seedId: item.sentence.seedId)
-            showResult(ScoredAnswer(heard: heard, result: result), for: item)
+            showResult(scored, for: item)
         } catch {
             fail(error)
         }

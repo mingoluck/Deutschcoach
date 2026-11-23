@@ -67,6 +67,11 @@ struct AppleSpeechRecognizerTests {
         // Synthetic speech is clean, but leave room for one recognition slip.
         #expect(alignment.matchedCount >= alignment.words.count - 1, "heard: \(transcript.text)")
         #expect(volatileUpdates.withLock { $0 } > 0)
+        // §3.4: every segment carries its alternatives, the first ones making up the text.
+        #expect(!transcript.segments.isEmpty)
+        #expect(transcript.segments.allSatisfy { !$0.isEmpty })
+        let firstChoice = transcript.segments.map { $0[0] }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(firstChoice == transcript.text)
     }
 
     /// Live feedback must appear while the user is still speaking (needs `fastResults`).

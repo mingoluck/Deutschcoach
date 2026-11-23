@@ -41,6 +41,8 @@ nonisolated struct AnswerRecord: Sendable, Equatable {
     var outcome: PracticeOutcome
     var reason: NotAttemptedReason?
     var heard: String?
+    /// The recognizer's first choice, when it differs from `heard` (§3.4).
+    var top: String? = nil
     var engine: String?
     var mismatched: [Int]
 }
@@ -154,7 +156,7 @@ nonisolated struct PracticeStore: Sendable {
     @discardableResult
     func record(_ answer: AnswerRecord, for item: PracticeItem) async throws -> Bool {
         let ts = timestamp
-        let detail = PracticeEventDetail(heard: answer.heard, engine: answer.engine, reason: answer.reason,
+        let detail = PracticeEventDetail(heard: answer.heard, top: answer.top, engine: answer.engine, reason: answer.reason,
                                          mismatched: answer.mismatched.isEmpty ? nil : answer.mismatched)
         let detailJSON = String(decoding: try JSONEncoder().encode(detail), as: UTF8.self)
         return try await database.writer.write { db in

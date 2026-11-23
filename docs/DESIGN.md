@@ -29,7 +29,7 @@ A macOS app that coaches you in speaking German:
 | Database | SQLite via GRDB (Swift Package) |
 | Content | Seed JSON files bundled with the app and imported into the database automatically (§2.5) |
 | Speech synthesis | `AVSpeechSynthesizer` reads aloud live, using the system's enhanced/premium German voices. **No audio files are stored** |
-| Speech recognition | `SpeechAnalyzer` + `SpeechTranscriber` (de-DE, on-device). The recognizer is abstracted behind a protocol so other engines can be plugged in later |
+| Speech recognition | `SpeechAnalyzer` + `SpeechTranscriber` (de-DE, on-device), with alternative transcriptions and no hints (§3.4). The recognizer is abstracted behind a protocol so other engines can be plugged in later |
 | Recording | `AVAudioEngine` |
 | LLM | **Not used in 0.2.** The `LanguageModel` protocol and the Claude transport client (Messages API, streaming, retries, Keychain storage of the key) are kept for later (§8); nothing in the practice flow depends on them |
 
@@ -40,14 +40,14 @@ A macOS app that coaches you in speaking German:
 ### 2.1 Principles
 
 - The **content layer** (seed imports, entries, sentences) is filled only by seed files. The seeds bundled with the app are imported automatically (§2.5); importing upserts by `key` without affecting user data.
-- The **user layer** (progress, practice events, sessions) is never overwritten by a content import.
+- The **user layer** (progress, practice events, sessions, excluded words) is never overwritten by a content import. User marks on sentence words (excluded words, §3.4) are therefore stored in the user layer, never in `sentence.annotation`, which every seed update replaces.
 - The **practice unit is the sentence**: mastery is tracked per sentence, not per word.
 - Sentences are fixed text. Their translations and annotations are stored with them; nothing is generated at run time.
 - The native language is replaceable: it selects the sentence translation and the language of the whole UI (annotation labels and all interface text; the app sets the SwiftUI `locale` from it, so it switches at once). Only system-provided text (menu bar, window titles) and raw error messages stay in the system language or English. The current native language is stored in UserDefaults. Supported: Chinese (`zh`) and English (`en`); every sentence carries both translations.
 
 ### 2.2 Schema
 
-The 0.2 schema replaces the 0.1 tables in a new migration: the 0.1 content tables (`element`, `vocab_detail`, `grammar_detail`, `pattern_detail`, `element_link`, `word_form`) and user tables (`mastery`, `practice_event`, `batch`, `sentence`, `sentence_element`) are dropped, and the old development data is discarded. A later migration (M13) replaced the two mastery dimensions with one ladder: `progress` has one row per sentence, `practice_event` lost its `dimension` column, and progress was recomputed from the events. Another (M14) made practice draw from libraries instead of a user level: `session.level` became `session.seed_ids`, `session_item.blank_entry_id` was dropped (cloze blanks follow from `sentence_entry`), and `sentence` got an index on `seed_id`. The SQL below is the current schema.
+The 0.2 schema replaces the 0.1 tables in a new migration: the 0.1 content tables (`element`, `vocab_detail`, `grammar_detail`, `pattern_detail`, `element_link`, `word_form`) and user tables (`mastery`, `practice_event`, `batch`, `sentence`, `sentence_element`) are dropped, and the old development data is discarded. A later migration (M13) replaced the two mastery dimensions with one ladder: `progress` has one row per sentence, `practice_event` lost its `dimension` column, and progress was recomputed from the events. Another (M14) made practice draw from libraries instead of a user level: `session.level` became `session.seed_ids`, `session_item.blank_entry_id` was dropped (cloze blanks follow from `sentence_entry`), and `sentence` got an index on `seed_id`. M15 adds `excluded_token`. The SQL below is the current schema.
 
 ```sql
 -- ===== Content layer =====
@@ -113,7 +113,8 @@ CREATE TABLE progress (
   last_seen_at INTEGER
 );
 
--- Append-only practice events, kept forever. progress can be recomputed from them
+-- Append-only practice events, kept forever. progress can be recomputed from them.
+-- Sole exception: excluding words amends the event of the answer on screen (§3.4)
 CREATE TABLE practice_event (
   id          INTEGER PRIMARY KEY,
   ts          INTEGER NOT NULL,
@@ -121,7 +122,17 @@ CREATE TABLE practice_event (
   sentence_id INTEGER NOT NULL,
   mode        TEXT NOT NULL,           -- 'shadow' | 'cloze' | 'recall'
   outcome     TEXT NOT NULL CHECK (outcome IN ('pass','fail','not_attempted')),
-  detail      JSON                     -- recognized text, mismatched token indices, engine, reason: skipped|no_speech
+  detail      JSON                     -- heard (scored transcript), top (first choice, when different), mismatched token
+                                       -- indices, excluded annotation token indices, engine, reason: skipped|no_speech
+);
+
+-- words the user excluded from checking, per sentence (§3.4)
+CREATE TABLE excluded_token (
+  sentence_id INTEGER NOT NULL REFERENCES sentence(id),
+  token       INTEGER NOT NULL,        -- index into the sentence's annotation words
+  form        TEXT NOT NULL,           -- the token's form when excluded; applies only while it still matches
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (sentence_id, token)
 );
 
 CREATE TABLE session (
@@ -245,7 +256,7 @@ Two actions in Settings › “词库” (Library):
 
 | Action | Deletes | Keeps |
 |---|---|---|
-| “清空练习记录” (Clear Practice Records) | `practice_event`, `progress`, `session` (cascading to `session_item`) | All content |
+| “清空练习记录” (Clear Practice Records) | `practice_event`, `progress`, `session` (cascading to `session_item`) | All content; excluded words (`excluded_token`), which concern recognition, not progress |
 | “重置数据库” (Reset Database) | Every row of every table, user layer first, then content (including `seed_import`) | The schema and migration history; settings and UserDefaults are not touched |
 
 - After a reset the bundled seeds are imported again at once (§2.5), so the library is never empty.
@@ -306,7 +317,11 @@ Two actions in Settings › “词库” (Library):
 
 ### 3.4 Scoring
 
-**No recognition bias**: the recognizer is never given the target sentence as a hint (e.g. `AnalysisContext.contextualStrings`). Biasing would make it "hear" the correct answer and hide real errors.
+**No recognition bias**: the recognizer is never given the target sentence or its words as a hint. Biasing would make it "hear" the correct answer and hide real errors, above all the ones practice is about (*den/dem*, *einen/einem*, adjective and verb endings).
+
+Hinting only proper nouns was considered and measured (November 2026, TTS audio of sentences with rare names such as *Wyrwich*, *Szymanski*, *Itzehoe*): `AnalysisContext.contextualStrings` has no effect on the German `SpeechTranscriber` (set at creation or after start) nor on `DictationTranscriber`; transcripts were identical with and without hints. A custom language model (`SFCustomLanguageModelData`, pronunciations in X-SAMPA) would work only with `DictationTranscriber`, whose recognition of ordinary words was worse, so it is not used. Recognition slips are handled after recognition instead: alternatives (below) and excluded words.
+
+**Alternative transcriptions**: the transcriber reports alternatives (`.alternativeTranscriptions`); each finalized result carries a ranked list `alternatives`, the first being the recognizer's best guess. An utterance may be finalized in several results (segments). The transcript that is scored is chosen segment by segment, in order: each segment takes the alternative that gives the fewest differences (best reading, rule 5) given the segments before it as already chosen and the segments after it at their first alternative; ties keep the higher-ranked alternative. So an answer passes when the recognizer considered the right words plausible for the user's audio, even if it ranked them second. The alternatives come from the audio alone, not from the target sentence.
 
 **Exact match after normalization**, the same rule in all three modes:
 
@@ -314,11 +329,21 @@ Two actions in Settings › “词库” (Library):
 2. Prices with cents are read as said: `2,80 €` / `2,80 Euro` → zwei Euro achtzig (`5,00 €` → fünf Euro). Unit abbreviations become their words: km, m, cm, m²/qm, kg, g, l → Kilometer, Meter, Zentimeter, Quadratmeter, Kilo, Gramm, Liter (Kilogramm counts as Kilo). The digit 1 written by the recognizer matches any form of *ein* (ein, eine, einen, einem, einer, eines, eins), since `1 km` may stand for "einen Kilometer"; a form of *ein* said as a word must still be the right one. Symbols the recognizer writes for spoken words become those words: `€` → Euro, `$` → Dollar, `£` → Pfund, `%` → Prozent, `°` → Grad, `&` → und (`20 €` = zwanzig Euro). Digits are written out in words, on both sides the same way: integers (`12` → zwölf; `1,80` and `20.000` are read as one number), clock times (`8:00` / `8.00` → acht Uhr, `15:30` → fünfzehn Uhr dreißig; a following `Uhr` is part of the time).
 3. The answer is compared with two readings of the sentence: `spoken` (when present) and `de`. So the recognizer may write a number in digits or in words. The word sequences are aligned (as in 0.1). **All words equal and no extra words, for either reading → `pass`; anything else → `fail`.**
    - **Foreign names are not checked**: a German recognizer cannot write names such as *García González*. A token annotated `PROPN` whose form contains a letter outside the German alphabet (a–z, ä, ö, ü, ß; e.g. é, í, ñ, ç, ş) is a foreign name. A run of consecutive foreign-name words in the sentence matches any 1 to 2×(run length) heard words, whatever they are, except words that occur elsewhere in the sentence (so a name never takes a neighbor's word); saying nothing there is still a missing word. Other proper nouns (*Berlin*, *Müller*, *Watanabe*) are compared like any word. In the comparison shown after a failure, a foreign name is gray, followed by what was heard.
-4. No valid speech recognized, or the user tapped Skip → `not_attempted`.
-5. On a failure, the reading with fewer differences is shown under the answer with the mismatched words marked (and extra words listed); `detail.mismatched` holds the word indices of that reading, and `detail.heard` the transcription, from which the history recomputes the comparison.
+   - **Excluded words are not checked**: a token the user excluded in this sentence (see "Excluding words" below) is treated like a foreign name, and joins a run with adjacent foreign names or excluded tokens.
+4. No valid speech recognized (judged on the first alternatives), or the user tapped Skip → `not_attempted`.
+5. On a failure, the reading with fewer differences is shown under the answer with the mismatched words marked (and extra words listed); `detail.mismatched` holds the word indices of that reading, `detail.heard` the scored transcript (chosen from the alternatives), `detail.top` the recognizer's first-choice transcript when it differs, and `detail.excluded` the annotation token indices that were not checked in this answer because the user excluded them (excluded before or during this answer); the history recomputes the comparison from `heard` and `excluded`, so removing an exclusion later does not change past results.
+
+**Excluding words** (“不考察”, not checked): on the result of a `fail`, the user may click a mismatched word (misread or missing) to exclude it from checking in this sentence, typically a word the recognizer keeps writing wrong although it was said right.
+
+- Only content words can be excluded: tokens annotated `NOUN`, `PROPN`, `ADJ`, `ADV` or `VERB`. Articles, pronouns, prepositions, auxiliaries, conjunctions and particles carry the case and agreement practice is about and are always checked.
+- A word of the compared reading maps to the annotation token with the same normalized form: the n-th occurrence of a form in the reading maps to its n-th occurrence among the tokens of `de`. A word without such a token (e.g. a number written out in `spoken`) cannot be excluded.
+- Excluding a word stores the token in `excluded_token` for **this sentence only**; it never applies to other sentences, even with the same word. It takes effect at once: (1) **this answer** is scored again without that word; if every remaining word matches and nothing extra was said, the answer becomes `pass`; (2) **every later answer** of this sentence leaves the token unchecked (rule 3), while the form at that token index still equals the stored `form` (a seed update may change the sentence).
+- Clicking an excluded word again on the result undoes it: the word is checked again in this answer, and the row is removed. Exclusions can also be removed from the history (§6).
+- The amended outcome and `detail` are written to the answer's `practice_event`, and `progress` is recomputed from the events, in one transaction. This is the only change ever made to an existing event: only the event of the answer on screen, only while its result is shown.
+- In the comparison, an excluded word is gray with what was heard, like a foreign name.
 
 - One event per sentence per answer; every mode moves the same ladder (§3.5).
-- There is no lenient matching of inflected forms and no paraphrase judge in 0.2; an answer that differs from the sentence fails (foreign names aside, rule 3).
+- There is no lenient matching of inflected forms and no paraphrase judge in 0.2; an answer that differs from the sentence fails (foreign names and excluded words aside, rule 3; alternatives are only other readings of the same audio).
 - Incomplete attempts (quitting midway) are discarded: no event is written, the item stays `pending`, and it continues next time.
 - The event, the `progress` update, and `session_item.status` are written in a single transaction.
 
@@ -344,6 +369,7 @@ mode:  shadow | cloze | recall (7 = mastered)
 - The checked sentences are practiced in history order (newest session first, then by position), each in **the mode it had in that session**; cloze blanks follow §3.2 as usual.
 - It runs in a sheet over the history screen with the same sentence, answer and result display as the practice screen. The header shows “临时练习” (Re-practice) and the position instead of the library progress; the sheet can be closed at any time. At the end it shows the number passed, with “完成” (Done) and “再练一遍” (Again: the same sentences once more).
 - Answers are scored as in §3.4, but **nothing is written**: no `practice_event`, no `progress` or `last_seen_at` change, no `session` or `session_item`. So mastery, sentence selection and the history are unaffected.
+- Words can be excluded on a failure as in §3.4: the answer is scored again on screen, and the `excluded_token` row is written (or removed), since it concerns recognition, not mastery. That is the only write.
 - The `active` session is untouched; a recording in progress on the practice screen is stopped (and discarded, §3.4) when the re-practice starts.
 
 ---
@@ -507,7 +533,7 @@ Interactive visual reference: the label set review page (an artifact made by Cla
 
 ## 6. UI
 
-- **Practice screen**: a header (not clickable) with the library of the current sentence (title, level, “已掌握 X / N” Mastered X of N) and its **library progress**; below it the mode and the position in the session. The rest shows only the German sentence, annotation, and translation (translation mode shows only the translation); a record button; a skip button; while recording, the in-progress (volatile) transcription is shown live as feedback, and only the final transcription is scored; after answering, the correct answer is shown and read aloud, with mismatched words marked.
+- **Practice screen**: a header (not clickable) with the library of the current sentence (title, level, “已掌握 X / N” Mastered X of N) and its **library progress**; below it the mode and the position in the session. The rest shows only the German sentence, annotation, and translation (translation mode shows only the translation); a record button; a skip button; while recording, the in-progress (volatile) transcription is shown live as feedback, and only the final transcription is scored; after answering, the correct answer is shown and read aloud, with mismatched words marked. On a failure, mismatched content words in the comparison can be clicked to exclude them (“不考察”, §3.4; a help tag says so) and clicked again to undo; the result and library progress update at once.
 - **Library progress** counts the library's active sentences (N) by their ladder level (§3.5), shown as five rings, each a share of N in whole percent (a share that is neither zero nor whole never shows as 0 % or 100 %):
 
 | Ring | Sentences counted |
@@ -519,7 +545,7 @@ Interactive visual reference: the label set review page (an artifact made by Cla
 | 已掌握 Mastered | level 7 |
 
 - **While the bundled seeds are imported** (first launch or after an app update), the practice screen shows a short progress state.
-- **History screen**: the 10 most recent sessions, read-only, each with the titles of its libraries. Each sentence shows its regional tag (§3.3), its annotation, translation, mode and result (passed, mismatched words, skipped), from `practice_event`, and a checkbox; each session has “全选” (Select All). A bar above the list shows the number checked, “清除选择” (Clear), “选择所有错题” (Select Mistakes: adds every item answered with mistakes, `fail`, to the checked ones; skipped or unheard items do not count) and “再次练习” (Practice Again, §3.6).
+- **History screen**: the 10 most recent sessions, read-only, each with the titles of its libraries. Each sentence shows its regional tag (§3.3), its annotation, translation, mode and result (passed, mismatched words, excluded words in gray, skipped), from `practice_event`, and a checkbox; a sentence with excluded words lists them (“不考察” Not checked), each with a button to check it again (removes the `excluded_token` row; past results keep their comparison); each session has “全选” (Select All). A bar above the list shows the number checked, “清除选择” (Clear), “选择所有错题” (Select Mistakes: adds every item answered with mistakes, `fail`, to the checked ones; skipped or unheard items do not count) and “再次练习” (Practice Again, §3.6).
 - **Settings screen**: the standard macOS Settings window (⌘,) with two tabs:
   - “通用” (General): native language (中文 / English) and voice selection (installed German voices, stored in UserDefaults, with a preview), and a speech rate slider (0.50×–1.00× of the system default rate in steps of 0.05, showing the current multiplier, default 0.85×, stored in UserDefaults; used for all reading aloud). There is no API key field in 0.2.
   - “词库” (Library): every library from `seed_import` with a checkbox (the libraries practiced), its title and level, “已掌握 X / N” and its library progress, and its id, version, counts and import time; “清空练习记录” (Clear Practice Records) and “重置数据库” (Reset Database) (§2.6).
@@ -541,6 +567,7 @@ Milestones M1–M7 built version 0.1 (project setup, speech loop, annotation ren
 | M12 | **B1 seed**, as M10 (in several batches) | As M10 |
 | M13 | **Mastery ladder.** Replace the two mastery dimensions with one level 1–7 per sentence (§3.5), mode by level and new base weights (§3.2); migration: `progress` with one row per sentence, `practice_event.dimension` dropped, progress recomputed from the events | Unit tests pass; an existing database migrates with its history intact and practice continues |
 | M14 | **Practice by library.** Checked libraries instead of a user level (§3.1, §3.2); regional sentences practiced with a tag (§3.3); cloze blanks every linked entry; migration: `session.seed_ids`, `session_item.blank_entry_id` dropped, index on `sentence.seed_id`; library progress on the practice screen and in Settings › Library (§6) | Unit tests pass; an existing database migrates with its history; practice with several checked libraries; changing the selection starts a new session |
+| M15 | **Recognition tolerance** (§3.4), in two steps with one commit each: (1) alternative transcriptions, segment-wise choice of the scored transcript, `detail.top`; (2) excluding words on a failure: `excluded_token` migration, re-scoring and amending the event with `progress` recomputed, excluded tokens unchecked in later answers, history display and removal, re-practice behavior (§3.6). Recognition hints were measured to have no effect and are not used | Unit tests pass for each step; an answer whose right words are only an alternative passes; excluding the misread words of a failed answer turns it into a pass with progress updated, and later answers of that sentence do not check them |
 
 Make one git commit after each milestone is completed; the seed milestones may commit once per batch.
 

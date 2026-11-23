@@ -64,8 +64,10 @@ nonisolated enum NotAttemptedReason: String, Codable, Sendable {
 
 /// The `detail` column of `practice_event`.
 nonisolated struct PracticeEventDetail: Codable, Sendable, Equatable {
-    /// The final recognized text.
+    /// The scored transcript: the recognizer's alternatives chosen as in DESIGN.md §3.4.
     var heard: String?
+    /// The recognizer's first-choice transcript, only when it differs from `heard`.
+    var top: String? = nil
     var engine: String?
     var reason: NotAttemptedReason?
     /// Token indices of the sentence that did not match.
