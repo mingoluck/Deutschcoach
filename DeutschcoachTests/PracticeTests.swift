@@ -122,6 +122,12 @@ struct AnswerMatcherTests {
         #expect(score("Das kostet tausendhundert Euro.", "Das kostet eintausendeinhundert Euro").outcome == .pass)
         #expect(score("Das kostet zweitausendhundert Euro.", "Das kostet 2100 €").outcome == .pass)
         #expect(score("Ich wohne in Zimmer hunderteins.", "Ich wohne in Zimmer 102").outcome == .fail)
+        // Years from 1100 to 1999 said as hundreds.
+        #expect(score("Ich bin neunzehnhundertneunundneunzig geboren.", "Ich bin 1999 geboren").outcome == .pass)
+        #expect(score("Wir haben 1980 geheiratet.", spoken: "Wir haben neunzehnhundertachtzig geheiratet.",
+                      "Wir haben tausendneunhundertachtzig geheiratet").outcome == .pass)
+        #expect(score("Das kostet elfhundert Euro.", "Das kostet 1100 €").outcome == .pass)
+        #expect(score("Ich bin neunzehnhundertneunundneunzig geboren.", "Ich bin 1899 geboren").outcome == .fail)
         #expect(score("Ich trinke jeden Tag zwei Liter Wasser.", "Ich trinke jeden Tag 2 l Wasser").outcome == .pass)
         #expect(score("Der Tisch ist zwei Meter lang.", "Der Tisch ist 2 m lang").outcome == .pass)
         #expect(score("Ich brauche ein Kilogramm Mehl.", "Ich brauche ein Kilo Mehl").outcome == .pass)
