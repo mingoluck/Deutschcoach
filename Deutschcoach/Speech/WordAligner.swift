@@ -105,15 +105,46 @@ nonisolated enum WordAligner {
         heardTokens(text).map(\.key)
     }
 
-    /// The recognizer writes clock times in digits ("8:00", "8.15 Uhr") although the learner
-    /// says them in words: "8:00" → "acht" "uhr", "8:15" → "acht" "uhr" "fünfzehn".
+    /// The recognizer writes clock times in digits ("8:00", "8.15 Uhr", sometimes with seconds:
+    /// "2:30:30") although the learner says them in words: "8:00" → "acht" "uhr",
+    /// "8:15" → "acht" "uhr" "fünfzehn". Seconds are not said and are dropped.
     static func expandClockTime(_ token: String) -> [String]? {
+        clockTime(token).map { formalReading(hour: $0.hour, minute: $0.minute) }
+    }
+
+    private static func clockTime(_ token: String) -> (hour: Int, minute: Int)? {
         let core = token.trimmingCharacters(in: .punctuationCharacters.subtracting(CharacterSet(charactersIn: ":.")))
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        guard let match = core.wholeMatch(of: /(\d{1,2})[:.](\d{2})/),
-              let hour = Int(match.1), let minute = Int(match.2), hour <= 24, minute < 60
+        guard let match = core.wholeMatch(of: /(\d{1,2})(?::(\d{2})(?::\d{2})?|\.(\d{2}))/),
+              let hour = Int(match.1), let minute = Int(match.2 ?? match.3 ?? ""), hour <= 24, minute < 60
         else { return nil }
-        return [spellOut(hour), "uhr"] + (minute == 0 ? [] : [spellOut(minute)])
+        return (hour, minute)
+    }
+
+    /// "acht uhr fünfzehn"; one o'clock is "ein uhr".
+    private static func formalReading(hour: Int, minute: Int) -> [String] {
+        [hour == 1 ? "ein" : spellOut(hour), "uhr"] + (minute == 0 ? [] : [spellOut(minute)])
+    }
+
+    /// Every way a clock time may be said: the formal reading first, then the colloquial ones on
+    /// the 12-hour clock (2:30 and 14:30 = halb drei, 2:15 = viertel nach zwei, 2:45 = viertel
+    /// vor drei = dreiviertel drei, 2:10 = zehn nach zwei, 2:25 = fünf vor halb drei, …).
+    static func clockReadings(_ token: String) -> [[String]]? {
+        guard let (hour, minute) = clockTime(token) else { return nil }
+        func twelve(_ h: Int) -> String { spellOut(h % 12 == 0 ? 12 : h % 12) }
+        let current = twelve(hour), next = twelve(hour + 1)
+        var readings = [formalReading(hour: hour, minute: minute)]
+        switch minute {
+        case 0: readings.append([current])
+        case 1...20: readings.append([spellOut(minute), "nach", current])
+        case 21...29: readings.append([spellOut(30 - minute), "vor", "halb", next])
+        case 30: readings.append(["halb", next])
+        case 31...39: readings.append([spellOut(minute - 30), "nach", "halb", next])
+        default: readings.append([spellOut(60 - minute), "vor", next])
+        }
+        if minute == 15 { readings.append(["viertel", "nach", current]) }
+        if minute == 45 { readings += [["viertel", "vor", next], ["dreiviertel", next]] }
+        return readings
     }
 
     /// Symbols the recognizer writes for words the learner says (`20 €` for "zwanzig Euro").
@@ -133,20 +164,35 @@ nonisolated enum WordAligner {
         return text
     }
 
-    /// Heard tokens with their original spelling (for display) and normalized key.
+    /// Heard tokens with their original spelling (for display) and normalized key. A clock time
+    /// becomes its formal reading.
     private static func heardTokens(_ text: String) -> [(text: String, key: String)] {
-        var result: [(text: String, key: String)] = []
+        heardVariants(text, limit: 1)[0]
+    }
+
+    /// The heard tokens once for each combination of the ways its clock times may be said (at most
+    /// `limit` variants), the formal readings first.
+    private static func heardVariants(_ text: String, limit: Int = 64) -> [[(text: String, key: String)]] {
+        var variants: [[(text: String, key: String)]] = [[]]
+        var afterClockTime = false
         for raw in expandSymbols(text).split(whereSeparator: \.isWhitespace).map(String.init) {
-            if let expanded = expandClockTime(raw) {
-                // A following "Uhr" ("8:00 Uhr") is already part of the expansion.
-                result += expanded.map { (text: raw, key: $0) }
+            if let readings = clockReadings(raw) {
+                // A following "Uhr" ("8:00 Uhr") is already part of the reading.
+                variants = variants.flatMap { variant in
+                    readings.map { variant + $0.map { (text: raw, key: $0) } }
+                }
+                variants = Array(variants.prefix(limit))
+                afterClockTime = true
                 continue
             }
             let key = normalize(raw)
-            if key == "uhr", let previous = result.last, expandClockTime(previous.text) != nil { continue }
-            if !key.isEmpty { result.append((raw, key)) }
+            if key == "uhr", afterClockTime { afterClockTime = false; continue }
+            if !key.isEmpty {
+                variants = variants.map { $0 + [(raw, key)] }
+                afterClockTime = false
+            }
         }
-        return result
+        return variants
     }
 
     // MARK: - Alignment
@@ -157,14 +203,25 @@ nonisolated enum WordAligner {
     /// sentence itself, which keeps a run from taking over a neighbor's word. Target words whose
     /// index is in `unchecked` (words the user excluded) are aligned the same way and join a run
     /// with adjacent names.
+    /// A clock time in `heard` may be said in several ways (`clockReadings`); the reading that
+    /// fits the target best is used.
     static func align(target tokens: [String], heard: String, names: Set<String> = [],
                       unchecked: Set<Int> = []) -> Alignment {
         let target: [(index: Int, text: String, key: String)] = tokens.enumerated().compactMap { index, token in
             let key = normalize(token)
             return key.isEmpty ? nil : (index, token, key)
         }
-        // Keep the heard words' original spelling for display.
-        let heardTokens = heardTokens(heard)
+        var best: (alignment: Alignment, cost: Int)?
+        for variant in heardVariants(heard) {
+            let result = align(target: target, heardTokens: variant, names: names, unchecked: unchecked)
+            if best == nil || result.cost < best!.cost { best = result }
+        }
+        return best!.alignment
+    }
+
+    private static func align(target: [(index: Int, text: String, key: String)],
+                              heardTokens: [(text: String, key: String)], names: Set<String>,
+                              unchecked: Set<Int>) -> (alignment: Alignment, cost: Int) {
 
         // Alignment units: a single word, or a run of consecutive foreign names / excluded words.
         func isUnchecked(_ t: Int) -> Bool { names.contains(target[t].key) || unchecked.contains(target[t].index) }
@@ -249,7 +306,7 @@ nonisolated enum WordAligner {
                 j += 1
             }
         }
-        return Alignment(words: words, extra: extra)
+        return (Alignment(words: words, extra: extra), cost[0][0])
     }
 
     /// Aligns two texts that are tokenized the same way, digits and clock times included, so that

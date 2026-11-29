@@ -33,6 +33,21 @@ struct WordAlignerClockTimeTests {
         #expect(WordAligner.words(in: "um 20:30.") == ["um", "zwanzig", "uhr", "dreissig"])
     }
 
+    @Test func clockTimesInDigitsMatchColloquialReadings() {
+        // The recognizer writes "2:30:30 Uhr" for spoken "halb drei".
+        #expect(WordAligner.align(sentence: "Es ist halb drei.", heard: "Es ist 2:30:30 Uhr.").allMatched)
+        #expect(WordAligner.align(sentence: "Es ist halb drei.", heard: "es ist 14:30").allMatched)
+        #expect(WordAligner.align(sentence: "Es ist Viertel nach zwei.", heard: "Es ist 2:15 Uhr").allMatched)
+        #expect(WordAligner.align(sentence: "Es ist Viertel vor drei.", heard: "Es ist 2:45").allMatched)
+        #expect(WordAligner.align(sentence: "Es ist zehn vor drei.", heard: "Es ist 2:50").allMatched)
+        #expect(WordAligner.align(sentence: "Es ist fünf vor halb drei.", heard: "Es ist 2:25").allMatched)
+        #expect(WordAligner.align(sentence: "Es ist fünf nach halb eins.", heard: "Es ist 12:35").allMatched)
+        #expect(WordAligner.align(sentence: "Wir essen um ein Uhr.", heard: "wir essen um 1:00 Uhr").allMatched)
+        // A different time is still wrong.
+        #expect(!WordAligner.align(sentence: "Es ist halb drei.", heard: "Es ist 3:30").allMatched)
+        #expect(WordAligner.align(expected: "Es ist halb drei.", heard: "Es ist 2:30").allMatched)
+    }
+
     @Test func otherNumbersAreUnchanged() {
         #expect(WordAligner.expandClockTime("8") == nil)
         #expect(WordAligner.expandClockTime("3.500") == nil)
