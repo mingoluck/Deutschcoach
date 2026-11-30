@@ -102,3 +102,53 @@ struct WordAlignerAlignmentTests {
         #expect(result.words[5].status == .substituted(heard: "Birne"))
     }
 }
+
+struct WordAlignerWordBoundaryTests {
+    @Test func wordHeardSplit() {
+        let result = WordAligner.align(sentence: "Herzlichen Glückwunsch zum Geburtstag!",
+                                       heard: "Herz Lichen Glückwunsch zum Geburtstag.")
+        #expect(result.allMatched)
+        #expect(result.extra.isEmpty)
+        #expect(result.words[0].status == .joined(heard: "Herz Lichen"))
+        #expect(result.words[1].status == .match)
+    }
+
+    @Test func wordHeardSplitInThree() {
+        let result = WordAligner.align(sentence: "Ich mache Hausaufgaben.", heard: "Ich mache Haus auf Gaben")
+        #expect(result.allMatched)
+        #expect(result.extra.isEmpty)
+        #expect(result.words[2].status == .joined(heard: "Haus auf Gaben"))
+    }
+
+    @Test func wordsHeardJoined() {
+        let result = WordAligner.align(sentence: "Ich bin zu Hause.", heard: "Ich bin zuhause")
+        #expect(result.allMatched)
+        #expect(result.extra.isEmpty)
+        #expect(result.words.map(\.status) == [.match, .match, .joined(heard: nil), .joined(heard: "zuhause")])
+    }
+
+    @Test func splitNumberIsNormalizedAgain() {
+        // "ein hundert" joins to "einhundert", which equals "hundert" (the ein is optional).
+        #expect(WordAligner.align(sentence: "Das kostet hundert Euro.", heard: "Das kostet ein hundert Euro").allMatched)
+        #expect(WordAligner.align(sentence: "Das kostet 23 Euro.", heard: "Das kostet drei und zwanzig Euro").allMatched)
+    }
+
+    @Test func joinMustBeExact() {
+        // A wrong ending is still a mistake, however the word was split.
+        let result = WordAligner.align(sentence: "Herzlichen Glückwunsch!", heard: "Herz Liche Glückwunsch")
+        #expect(!result.allMatched || !result.extra.isEmpty)
+        #expect(!WordAligner.align(sentence: "Ich bin zu Hause.", heard: "Ich bin zuhaus").allMatched)
+    }
+
+    @Test func separateWordsStillMatchOneByOne() {
+        let result = WordAligner.align(sentence: "Ich bin zu Hause.", heard: "Ich bin zu Hause")
+        #expect(result.words.allSatisfy { $0.status == .match })
+    }
+
+    @Test func namesDoNotJoin() {
+        let result = WordAligner.align(target: ["Ich", "heiße", "José", "Ramón"], heard: "Ich heiße Jose Ramon",
+                                       names: ["josé", "ramón"])
+        #expect(result.allMatched)
+        #expect(result.words[2].status == .name(heard: nil))
+    }
+}

@@ -2,7 +2,8 @@ import SwiftUI
 
 extension Alignment {
     /// Matched words plain, misread words red with what was heard, missing words struck through,
-    /// foreign names and excluded words (not checked) gray with what was heard.
+    /// foreign names and excluded words (not checked) gray with what was heard, words heard with
+    /// other word boundaries plain with what was heard in gray.
     var attributedText: AttributedString {
         var result = AttributedString()
         for (offset, word) in words.enumerated() {
@@ -32,6 +33,12 @@ extension Alignment.Word {
             var heardPiece = AttributedString(" (\(heard))")
             heardPiece.foregroundColor = .secondary
             piece += heardPiece
+        case .joined(let heard):
+            if let heard {
+                var heardPiece = AttributedString(" (\(heard))")
+                heardPiece.foregroundColor = .secondary
+                piece += heardPiece
+            }
         case .missing:
             piece.foregroundColor = .red
             piece.strikethroughStyle = .single

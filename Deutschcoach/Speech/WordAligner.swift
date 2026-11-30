@@ -13,11 +13,15 @@ nonisolated struct Alignment: Sendable, Equatable {
         case name(heard: String?)
         /// A word the user excluded from checking (DESIGN.md §3.4), aligned like a foreign name.
         case excluded(heard: String?)
+        /// The word was heard with other word boundaries (DESIGN.md §3.4): split into several
+        /// heard words ("Herz Lichen"), or joined with its neighbors into one ("zuhause"). The
+        /// last word of a joined run carries what was heard; the others carry nil.
+        case joined(heard: String?)
 
         /// Whether the word counts as correct.
         var isAccepted: Bool {
             switch self {
-            case .match, .name, .excluded: true
+            case .match, .name, .excluded, .joined: true
             case .substituted, .missing: false
             }
         }
@@ -246,6 +250,26 @@ nonisolated enum WordAligner {
                   !sentenceWords.contains(heardTokens[j + longest].key) { longest += 1 }
             return 1..<longest + 1
         }
+        // One target word heard as k > 1 adjacent words ("Herzlichen" as "Herz Lichen").
+        func splitLengths(_ u: Int, from j: Int) -> [Int] {
+            guard m - j >= 2 else { return [] }
+            let key = target[units[u].range.lowerBound].key
+            return (2...min(maxJoin, m - j)).filter { k in
+                matches(key, normalize(heardTokens[j..<j + k].map(\.key).joined()))
+            }
+        }
+        // k > 1 adjacent target words heard as one word ("zu Hause" as "zuhause").
+        func joinLengths(_ u: Int, from j: Int) -> [Int] {
+            var lengths: [Int] = []
+            var joined = target[units[u].range.lowerBound].key
+            var k = 1
+            while k < maxJoin, u + k < n, !units[u + k].isName {
+                joined += target[units[u + k].range.lowerBound].key
+                k += 1
+                if matches(normalize(joined), heardTokens[j].key) { lengths.append(k) }
+            }
+            return lengths
+        }
         // cost[u][j] = edit distance between units[u...] and heard[j...]; a missing unit costs
         // one per word.
         var cost = Array(repeating: Array(repeating: 0, count: m + 1), count: n + 1)
@@ -260,6 +284,8 @@ nonisolated enum WordAligner {
                 } else {
                     let same = matches(target[units[u].range.lowerBound].key, heardTokens[j].key)
                     best = min(best, cost[u + 1][j + 1] + (same ? 0 : 1))  // match / substitution
+                    for k in splitLengths(u, from: j) { best = min(best, cost[u + 1][j + k]) }
+                    for k in joinLengths(u, from: j) { best = min(best, cost[u + k][j + 1]) }
                 }
                 cost[u][j] = best
             }
@@ -293,6 +319,21 @@ nonisolated enum WordAligner {
                         words.append(.init(index: word.index, text: word.text, status: status))
                         u += 1; j += 1
                         continue
+                    }
+                    for k in splitLengths(u, from: j) where cost[u][j] == cost[u + 1][j + k] {
+                        let heardText = heardTokens[j..<j + k].map(\.text).joined(separator: " ")
+                        words.append(.init(index: word.index, text: word.text, status: .joined(heard: heardText)))
+                        u += 1; j += k
+                        continue traceback
+                    }
+                    for k in joinLengths(u, from: j) where cost[u][j] == cost[u + k][j + 1] {
+                        for offset in 0..<k {
+                            let t = target[units[u + offset].range.lowerBound]
+                            let shown = offset == k - 1 ? heardTokens[j].text : nil
+                            words.append(.init(index: t.index, text: t.text, status: .joined(heard: shown)))
+                        }
+                        u += k; j += 1
+                        continue traceback
                     }
                 }
             }
@@ -333,6 +374,9 @@ nonisolated enum WordAligner {
     }
 
     // MARK: - Private
+
+    /// The most words that one word may be heard as, or joined from (DESIGN.md §3.4).
+    private static let maxJoin = 3
 
     private static let german = Locale(identifier: "de_DE")
 
