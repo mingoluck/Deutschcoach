@@ -43,6 +43,12 @@ struct WordAlignerClockTimeTests {
         #expect(WordAligner.align(sentence: "Es ist fünf vor halb drei.", heard: "Es ist 2:25").allMatched)
         #expect(WordAligner.align(sentence: "Es ist fünf nach halb eins.", heard: "Es ist 12:35").allMatched)
         #expect(WordAligner.align(sentence: "Wir essen um ein Uhr.", heard: "wir essen um 1:00 Uhr").allMatched)
+        // The minutes may be counted in words.
+        #expect(WordAligner.align(sentence: "Es ist fünf Minuten nach eins.", heard: "Es ist 1:05 Uhr.").allMatched)
+        #expect(WordAligner.align(sentence: "Es ist zehn Minuten vor drei.", heard: "Es ist 2:50").allMatched)
+        #expect(WordAligner.align(sentence: "Es ist fünf Minuten vor halb drei.", heard: "Es ist 2:25").allMatched)
+        #expect(WordAligner.align(sentence: "Es ist eine Minute nach zwei.", heard: "Es ist 2:01").allMatched)
+        #expect(!WordAligner.align(sentence: "Es ist fünf Minuten nach eins.", heard: "Es ist 5:20 Uhr.").allMatched)
         // A different time is still wrong.
         #expect(!WordAligner.align(sentence: "Es ist halb drei.", heard: "Es ist 3:30").allMatched)
         #expect(WordAligner.align(expected: "Es ist halb drei.", heard: "Es ist 2:30").allMatched)

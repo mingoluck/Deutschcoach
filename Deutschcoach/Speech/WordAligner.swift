@@ -132,7 +132,8 @@ nonisolated enum WordAligner {
 
     /// Every way a clock time may be said: the formal reading first, then the colloquial ones on
     /// the 12-hour clock (2:30 and 14:30 = halb drei, 2:15 = viertel nach zwei, 2:45 = viertel
-    /// vor drei = dreiviertel drei, 2:10 = zehn nach zwei, 2:25 = fünf vor halb drei, …).
+    /// vor drei = dreiviertel drei, 2:10 = zehn nach zwei = zehn Minuten nach zwei, 2:25 = fünf
+    /// vor halb drei, …).
     static func clockReadings(_ token: String) -> [[String]]? {
         guard let (hour, minute) = clockTime(token) else { return nil }
         func twelve(_ h: Int) -> String { spellOut(h % 12 == 0 ? 12 : h % 12) }
@@ -145,6 +146,11 @@ nonisolated enum WordAligner {
         case 30: readings.append(["halb", next])
         case 31...39: readings.append([spellOut(minute - 30), "nach", "halb", next])
         default: readings.append([spellOut(60 - minute), "vor", next])
+        }
+        // "fünf nach eins" may also be said "fünf Minuten nach eins" ("eine Minute vor drei").
+        if let counted = readings.last, counted.count >= 3, ["nach", "vor"].contains(counted[1]) {
+            let minutes = counted[0] == spellOut(1) ? ["eine", "minute"] : [counted[0], "minuten"]
+            readings.append(minutes + counted.dropFirst())
         }
         if minute == 15 { readings.append(["viertel", "nach", current]) }
         if minute == 45 { readings += [["viertel", "vor", next], ["dreiviertel", next]] }
